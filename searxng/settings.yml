@@ -1,0 +1,13 @@
+# Override minimal : hérite de toute la config par défaut de l'image et ne
+# change que ce qui est nécessaire à Open WebUI.
+#
+# secret_key et limiter sont pilotés par les variables d'environnement
+# SEARXNG_SECRET / SEARXNG_LIMITER (voir compose.yaml), pas ici.
+use_default_settings: true
+
+search:
+  formats:
+    - html
+    # Indispensable : sans le format json, SearXNG répond 403 aux requêtes
+    # d'Open WebUI. C'est la cause n°1 des recherches web qui échouent.
+    - json

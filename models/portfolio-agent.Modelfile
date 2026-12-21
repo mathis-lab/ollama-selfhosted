@@ -1,0 +1,12 @@
+# Modèle de l'agent du portfolio (chat de la home, cluster Talos -> egress
+# Tailscale ollama-pc). Dense 9B entièrement en VRAM : avec le 35B-A3B (40 %
+# seulement sur le GPU, ~12 tokens/s), le raisonnement prenait ~4 min par
+# question, et sans raisonnement le modèle répondait de mémoire au lieu
+# d'appeler ses outils.
+FROM qwen3.5:9b
+
+# L'agent passe par l'API compatible Anthropic (/v1/messages), qui ne transmet
+# pas num_ctx : la fenêtre se fixe ici, et prime sur OLLAMA_CONTEXT_LENGTH.
+# Prompt + 10 outils ~2,5K tokens, plus les résultats d'outils sur quelques
+# étapes : 32K suffit, et le KV cache (q8_0) tient à côté des poids.
+PARAMETER num_ctx 32768

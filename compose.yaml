@@ -1,0 +1,188 @@
+name: ollama-lab
+
+services:
+  ollama:
+    image: ollama/ollama:latest
+    container_name: ollama
+    restart: unless-stopped
+    ports:
+      # Bound to loopback only — le serveur Ollama n'a aucune auth.
+      - "127.0.0.1:${OLLAMA_PORT:-11434}:11434"
+    volumes:
+      - ollama-models:/root/.ollama
+    environment:
+      OLLAMA_HOST: 0.0.0.0:11434
+      # Qwen4 accepte 1M de contexte : à cette taille le KV cache seul
+      # dépasserait la VRAM. On plafonne, à ajuster dans .env.
+      # Ne pas descendre sous 8192 si un client batch tape sur l'API (un
+      # traducteur de manga envoie toutes les bulles d'une page en un appel) :
+      # ce qui dépasse la fenêtre est tronqué sans erreur, des lignes
+      # disparaissent silencieusement de la sortie.
+      OLLAMA_CONTEXT_LENGTH: ${OLLAMA_CONTEXT_LENGTH:-16384}
+      # Flash attention est requis pour que le KV cache quantisé soit pris en compte.
+      OLLAMA_FLASH_ATTENTION: "1"
+      OLLAMA_KV_CACHE_TYPE: ${OLLAMA_KV_CACHE_TYPE:-q8_0}
+      OLLAMA_KEEP_ALIVE: ${OLLAMA_KEEP_ALIVE:-30m}
+      # 12 Go de VRAM ne tiennent qu'un modèle à la fois : éviter qu'Ollama
+      # en charge un second et fasse tout basculer en RAM.
+      OLLAMA_MAX_LOADED_MODELS: "1"
+      OLLAMA_NUM_PARALLEL: "1"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    healthcheck:
+      test: ["CMD", "ollama", "ps"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+
+  # Sidecar Tailscale : le PC rejoint le tailnet comme un noeud à part entière
+  # (indépendant du Tailscale de Windows). Il publie uniquement Ollama, en HTTPS,
+  # via `tailscale serve` -> http://ollama:11434 sur le réseau compose.
+  # Userspace networking : pas besoin de /dev/net/tun ni de NET_ADMIN, donc
+  # compatible Docker Desktop / WSL2.
+  # serve.json est inline (config `tailscale-serve`, en bas) et pas en bind mount :
+  # au boot, Docker Desktop peut démarrer le conteneur avant que le disque WSL soit
+  # monté, le dossier monté arrive vide et Tailscale ne publie plus rien.
+  tailscale:
+    image: tailscale/tailscale:latest
+    container_name: tailscale
+    hostname: ${TS_HOSTNAME:-ollama-pc}
+    restart: unless-stopped
+    environment:
+      TS_AUTHKEY: ${TS_AUTHKEY:?manquant — cf. .env.example}
+      TS_HOSTNAME: ${TS_HOSTNAME:-ollama-pc}
+      TS_EXTRA_ARGS: --advertise-tags=${TS_TAGS:-tag:ollama-pc}
+      TS_STATE_DIR: /var/lib/tailscale
+      TS_USERSPACE: "true"
+      TS_SERVE_CONFIG: /config/serve.json
+    volumes:
+      - tailscale-state:/var/lib/tailscale
+    configs:
+      - source: tailscale-serve
+        target: /config/serve.json
+    depends_on:
+      ollama:
+        condition: service_healthy
+
+  open-webui:
+    image: ghcr.io/open-webui/open-webui:main
+    container_name: open-webui
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${WEBUI_PORT:-3000}:8080"
+    volumes:
+      - open-webui-data:/app/backend/data
+    environment:
+      OLLAMA_BASE_URL: http://ollama:11434
+      WEBUI_AUTH: ${WEBUI_AUTH:-False}
+      # Clé de signature des sessions. Par défaut start.sh la génère dans
+      # /app/backend, hors volume : chaque recréation du conteneur en tire une
+      # nouvelle, le token gardé par le navigateur devient invalide (401) et le
+      # front boucle sur /auths/signin. Dans le volume, elle survit.
+      WEBUI_SECRET_KEY_FILE: /app/backend/data/.webui_secret_key
+      # --- Recherche web ---
+      # ATTENTION : ce sont des PersistentConfig côté Open WebUI. Elles ne font
+      # qu'initialiser la base au PREMIER démarrage ; ensuite la valeur stockée
+      # gagne et ces variables sont ignorées. Sur un volume déjà existant, il
+      # faut configurer via Panneau d'administration → Paramètres → Recherche web.
+      # Voir README, section « Recherche web ».
+      ENABLE_WEB_SEARCH: ${ENABLE_WEB_SEARCH:-True}
+      WEB_SEARCH_ENGINE: searxng
+      SEARXNG_QUERY_URL: http://searxng:8080/search?q=<query>
+      WEB_SEARCH_RESULT_COUNT: ${WEB_SEARCH_RESULT_COUNT:-3}
+      WEB_SEARCH_CONCURRENT_REQUESTS: ${WEB_SEARCH_CONCURRENT_REQUESTS:-4}
+    depends_on:
+      ollama:
+        condition: service_healthy
+      searxng:
+        condition: service_started
+
+  searxng:
+    image: docker.io/searxng/searxng:latest
+    container_name: searxng
+    restart: unless-stopped
+    ports:
+      # Exposé surtout pour déboguer : l'UI SearXNG est consultable directement.
+      # Open WebUI l'atteint par le réseau interne, pas par ce port.
+      - "127.0.0.1:${SEARXNG_PORT:-8081}:8080"
+    volumes:
+      - ./searxng:/etc/searxng:rw
+    environment:
+      SEARXNG_SECRET: ${SEARXNG_SECRET:?manquant — cf. .env.example pour le générer}
+      # Le rate limiter embarque une détection de bot qui prend Open WebUI
+      # pour un scraper et renvoie des 403.
+      SEARXNG_LIMITER: "false"
+      SEARXNG_IMAGE_PROXY: "false"
+      SEARXNG_BASE_URL: http://localhost:${SEARXNG_PORT:-8081}/
+    # Capacités réduites au strict nécessaire : celles conservées servent
+    # uniquement à générer /etc/searxng/uwsgi.ini au premier démarrage.
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - SETGID
+      - SETUID
+      - DAC_OVERRIDE
+    logging:
+      driver: json-file
+      options:
+        max-size: "1m"
+        max-file: "1"
+
+  trilium:
+    image: triliumnext/trilium:latest
+    container_name: trilium
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${TRILIUM_PORT:-8080}:8080"
+    volumes:
+      - trilium-data:/home/node/trilium-data
+    environment:
+      TRILIUM_DATA_DIR: /home/node/trilium-data
+      # Le compose amont bind-monte /etc/timezone et /etc/localtime depuis
+      # l'hôte ; sous Docker Desktop ces fichiers viennent de la VM WSL et non
+      # de Windows. TZ fait le même travail sans dépendre du système de fichiers.
+      TZ: ${TZ:-Europe/Paris}
+
+  silverbullet:
+    image: ghcr.io/silverbulletmd/silverbullet:latest
+    container_name: silverbullet
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${SILVERBULLET_PORT:-8083}:3000"
+    volumes:
+      # Bind mount volontaire, pas un volume nommé : le principe même de ce
+      # modèle est que les notes soient des fichiers .md atteignables
+      # directement — pour les lire, les versionner, ou les indexer plus tard.
+      - ./space:/space
+    environment:
+      SB_USER: ${SB_USER:?manquant — cf. .env.example}
+      # Par défaut SilverBullet exécute n'importe quelle commande shell
+      # demandée depuis une page. Désactivé ici : une base de connaissance
+      # reçoit du contenu collé depuis l'extérieur.
+      SB_SHELL_BACKEND: ${SB_SHELL_BACKEND:-off}
+
+volumes:
+  tailscale-state:
+  ollama-models:
+  open-webui-data:
+  trilium-data:
+
+configs:
+  # $$ = $ littéral : ${TS_CERT_DOMAIN} est résolu par Tailscale, pas par compose.
+  tailscale-serve:
+    content: |
+      {
+        "TCP": { "443": { "HTTPS": true } },
+        "Web": {
+          "$${TS_CERT_DOMAIN}:443": {
+            "Handlers": { "/": { "Proxy": "http://ollama:11434" } }
+          }
+        }
+      }
